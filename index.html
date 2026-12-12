@@ -322,6 +322,12 @@
         <div id="nav-banner-instruction">—</div>
         <div id="nav-banner-distance">—</div>
       </div>
+      <!-- Next traffic signal on a drive route (updateSignalAlerts in app.js). Always follows the route; the
+           "Traffic signal voice alerts" setting only controls whether it is also spoken. -->
+      <div id="nav-banner-signal" class="hidden">
+        <svg width="12" height="20" viewBox="-7 -12 14 24" aria-hidden="true"><rect x="-6" y="-11" width="12" height="22" rx="4" fill="none" stroke="currentColor" stroke-width="2"/><circle cy="-5" r="2" fill="currentColor"/><circle r="2" fill="currentColor"/><circle cy="5" r="2" fill="currentColor"/></svg>
+        <span id="nav-banner-signal-text"></span>
+      </div>
     </div>
 
     <!-- "I'm on the train"/"I'm on the boat" manual boarding confirm — shown
@@ -810,7 +816,7 @@
 
     <section class="docs-section docs-section-first">
       <h3 class="docs-section-title">Settings</h3>
-      <p class="docs-blurb">Voice choice and diagnostic tools — the toggles below are off by default, since some of this can show sensitive details (like exact GPS coordinates) on screen.</p>
+      <p class="docs-blurb">Voice choice, spoken alerts and diagnostic tools — the diagnostic toggles below are off by default, since some of this can show sensitive details (like exact GPS coordinates) on screen.</p>
       <div class="docs-group">
         <div class="docs-toggle-row">
           <div class="docs-toggle-text">
@@ -818,6 +824,13 @@
             <div class="docs-toggle-hint">Which voice speaks turn-by-turn instructions. "System default" leaves the choice to your browser or device.</div>
           </div>
           <select id="voice-select" class="docs-select" aria-label="Voice"></select>
+        </div>
+        <div class="docs-toggle-row">
+          <div class="docs-toggle-text">
+            <div class="docs-toggle-label">Traffic signal voice alerts</div>
+            <div class="docs-toggle-hint">Speak "Traffic signal ahead" as you approach a signal while driving. On by default. Turning this off silences only the voice — signal markers on the route and the heads-up in the turn banner stay. Signal positions come from OpenStreetMap data, so a signal nobody has mapped won't be announced.</div>
+          </div>
+          <button id="signal-voice-toggle" type="button" class="toggle-switch active" role="switch" aria-checked="true" aria-label="Toggle traffic signal voice alerts"></button>
         </div>
         <div class="docs-toggle-row">
           <div class="docs-toggle-text">

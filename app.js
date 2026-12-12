@@ -24,6 +24,8 @@ import { setBounded } from './lib/bounded-cache.js';
 import { createLimiter } from './lib/limiter.js';
 import { enhanceSuggestionList } from './lib/suggestion-a11y.js';
 import { manageDialogFocus } from './lib/dialog-focus.js';
+import { extractRouteSignals, nextSignalAhead, dueSignalAnnouncement, fewestSignalIndexes } from './lib/route-signals.js';
+import { cumulativeDistancesM, buildSpeedLimitProfile } from './lib/trace-attributes.js';
 // Plus Code decoding is dynamically imported below — rarely needed, so skip loading it up front.
 
 // maplibregl and turf are loaded as plain <script> globals in index.html.
@@ -46,6 +48,7 @@ const el = {
   resolverDebugCloseBtn: document.getElementById('resolver-debug-close'),
   resolverDebugEndBtn: document.getElementById('resolver-debug-end'),
   debugModeToggle: document.getElementById('debug-mode-toggle'),
+  signalVoiceToggle: document.getElementById('signal-voice-toggle'),
   selfHostedValhallaToggle: document.getElementById('self-hosted-valhalla-toggle'),
   tomtomToggle: document.getElementById('tomtom-toggle'),
   voiceSelect: document.getElementById('voice-select'),
@@ -136,6 +139,8 @@ const el = {
   navBannerIcon: document.getElementById('nav-banner-icon'),
   navBannerInstruction: document.getElementById('nav-banner-instruction'),
   navBannerDistance: document.getElementById('nav-banner-distance'),
+  navBannerSignal: document.getElementById('nav-banner-signal'),
+  navBannerSignalText: document.getElementById('nav-banner-signal-text'),
   navSpeedRow: document.getElementById('nav-speed-row'),
   navSpeed: document.getElementById('nav-speed'),
   speedLimitSign: document.getElementById('speed-limit-sign'),
@@ -230,6 +235,7 @@ const state = {
   spokenNear: new Set(),
   spokenContinue: new Set(), // "Continue straight for X km", spoken once per long straight maneuver
   spokenInclines: new Set(), // grade-segment start indices already announced
+  spokenSignals: new Set(), // distAlongM of every traffic signal already announced (or deliberately skipped) this route
   voiceMode: 'all', // 'all' | 'off'
   arrivedAnnounced: false,
   arrivalCandidateStreak: 0, // consecutive fixes within ARRIVAL_RADIUS_M
@@ -878,6 +884,28 @@ mapLoad.then(() => {
         0.85, '#22c55e',
       ],
     },
+  });
+  // Traffic signals on the selected DRIVE route (see paintRouteSignals). Clustered, so a dense stretch collapses into
+  // one numbered badge at low zoom and splits into individual traffic-light glyphs as you zoom in. Both icons are
+  // drawn on demand (see drawSignalImage) rather than shipped as image files.
+  map.addSource('route-signals', { type: 'geojson', data: emptyFeatureCollection(), cluster: true, clusterRadius: 36, clusterMaxZoom: 15 });
+  map.addLayer({
+    id: 'route-signals-cluster',
+    type: 'symbol',
+    source: 'route-signals',
+    filter: ['has', 'point_count'],
+    layout: { 'icon-image': ['concat', 'signal-cluster-', ['to-string', ['min', ['get', 'point_count'], 99]]], 'icon-allow-overlap': true },
+  });
+  map.addLayer({
+    id: 'route-signals-glyph',
+    type: 'symbol',
+    source: 'route-signals',
+    filter: ['!', ['has', 'point_count']],
+    layout: { 'icon-image': 'signal-glyph', 'icon-allow-overlap': true },
+  });
+  map.on('styleimagemissing', (e) => {
+    const image = drawSignalImage(e.id);
+    if (image && !map.hasImage(e.id)) map.addImage(e.id, image, { pixelRatio: 2 });
   });
   map.on('click', 'route-alternates-line', (e) => {
     if (e.features.length) selectRouteOption(e.features[0].properties.optionIndex);
@@ -2619,6 +2647,24 @@ setResolverDebugEnabled(resolverDebugEnabled); // paints the toggle's initial st
 
 if (el.debugModeToggle) {
   el.debugModeToggle.addEventListener('click', () => setResolverDebugEnabled(!resolverDebugEnabled));
+}
+
+// "Traffic signal voice alerts" Settings toggle. On by default (unlike the diagnostic toggles); only '0' means off.
+// It silences just the spoken heads-up: signal markers and the on-screen banner row stay either way.
+const SIGNAL_VOICE_STORAGE_KEY = 'signalVoiceAlerts';
+let signalVoiceAlertsEnabled = localStorage.getItem(SIGNAL_VOICE_STORAGE_KEY) !== '0';
+function setSignalVoiceAlertsEnabled(enabled) {
+  signalVoiceAlertsEnabled = enabled;
+  localStorage.setItem(SIGNAL_VOICE_STORAGE_KEY, enabled ? '1' : '0');
+  if (el.signalVoiceToggle) {
+    el.signalVoiceToggle.classList.toggle('active', enabled);
+    el.signalVoiceToggle.setAttribute('aria-checked', String(enabled));
+  }
+}
+if (el.signalVoiceToggle) {
+  el.signalVoiceToggle.classList.toggle('active', signalVoiceAlertsEnabled);
+  el.signalVoiceToggle.setAttribute('aria-checked', String(signalVoiceAlertsEnabled));
+  el.signalVoiceToggle.addEventListener('click', () => setSignalVoiceAlertsEnabled(!signalVoiceAlertsEnabled));
 }
 
 // "Self-hosted Valhalla" Settings toggle overrides CONFIG.USE_SELF_HOSTED_VALHALLA per device; localStorage wins once set.
@@ -5029,54 +5075,116 @@ async function fetchElevationProfile(coords) {
   return data.range_height;
 }
 
-/** Returns a [{startM, speedLimitKmh, isGuessed}, ...] profile via Valhalla's /trace_attributes,
- * the only action carrying OSM `maxspeed` data. `shape_match: 'edge_walk'` snaps onto the exact
- * edges this route already used rather than re-guessing a path. Every field read is defensive
- * (fails safe, sign just doesn't show) since this hasn't been verified against a live response.
- * Returns null, not a thrown error, when nothing usable comes back. */
-async function fetchSpeedLimitProfile(coords) {
+/** Draws the two signal icons (2x pixel density) on a canvas: a traffic-light glyph, or an amber badge showing how
+ * many signals a cluster holds. Returns ImageData, or null for any other image id. */
+function drawSignalImage(id) {
+  const isCluster = id.startsWith('signal-cluster-');
+  if (id !== 'signal-glyph' && !isCluster) return null;
+  const w = isCluster ? 56 : 30;
+  const h = isCluster ? 56 : 52;
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d');
+  if (isCluster) {
+    ctx.fillStyle = '#f5a524';
+    ctx.strokeStyle = '#10151c';
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.arc(w / 2, h / 2, w / 2 - 3, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#10151c';
+    ctx.font = '800 28px -apple-system, "Segoe UI", Roboto, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(id.slice('signal-cluster-'.length), w / 2, h / 2 + 1);
+  } else {
+    const r = 9;
+    const x = 2, y = 2, bw = w - 4, bh = h - 4;
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + bw, y, x + bw, y + bh, r);
+    ctx.arcTo(x + bw, y + bh, x, y + bh, r);
+    ctx.arcTo(x, y + bh, x, y, r);
+    ctx.arcTo(x, y, x + bw, y, r);
+    ctx.closePath();
+    ctx.fillStyle = '#10151c';
+    ctx.fill();
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = '#f5a524';
+    ctx.stroke();
+    [['#ef4444', 14], ['#f5a524', 26], ['#22c55e', 38]].forEach(([color, cy]) => {
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      ctx.arc(w / 2, cy, 5, 0, Math.PI * 2);
+      ctx.fill();
+    });
+  }
+  return ctx.getImageData(0, 0, w, h);
+}
+
+/** Puts the selected drive route's signals on the map; null/empty clears them. Safe to call before the map has loaded. */
+function paintRouteSignals(signals) {
+  const source = map.getSource('route-signals');
+  if (!source) return;
+  source.setData({
+    type: 'FeatureCollection',
+    features: (signals || []).map((s) => ({ type: 'Feature', properties: {}, geometry: { type: 'Point', coordinates: s.lngLat } })),
+  });
+}
+
+/** Valhalla's /trace_attributes for a drive route: the only action carrying OSM `maxspeed` data, and it also flags
+ * traffic signals, so one call feeds both the speed-limit sign and the signal markers/alerts. `shape_match: 'edge_walk'`
+ * snaps onto the exact edges this route already used rather than re-guessing a path. Throws on any failure; callers
+ * treat that as "feature just doesn't show", never a user-facing error. */
+async function fetchTraceAttributes(coords) {
   const sampled = sampleCoords(coords, CONFIG.SPEED_LIMIT_MAX_POINTS);
   const shape = sampled.map(([lon, lat]) => ({ lat, lon }));
   const { res } = await fetchValhalla('trace_attributes', shape, { shape, shape_match: 'edge_walk', costing: 'auto' });
-  if (!res.ok) throw new Error(`Speed limit service returned HTTP ${res.status}.`);
+  if (!res.ok) throw new Error(`Route attributes service returned HTTP ${res.status}.`);
   const data = await res.json();
   const edges = data.edges;
   if (!Array.isArray(edges) || !edges.length) throw new Error('No edge attributes returned.');
-
   // Cumulative distance per sampled point, indexed the same way as edge_walk's shape indices,
   // so it can be compared directly against live traveledM (see onPositionUpdate).
-  const cumDistM = [0];
-  for (let i = 1; i < sampled.length; i++) {
-    cumDistM.push(cumDistM[i - 1] + turf.distance(sampled[i - 1], sampled[i], { units: 'meters' }));
-  }
-
-  const profile = [];
-  edges.forEach((edge) => {
-    const speedLimitKmh = typeof edge.speed_limit === 'number' ? edge.speed_limit : null;
-    if (speedLimitKmh == null) return; // no posted/known limit for this edge — nothing to show
-    const beginIdx = edge.begin_shape_index;
-    if (typeof beginIdx !== 'number' || beginIdx < 0 || beginIdx >= cumDistM.length) return;
-    profile.push({
-      startM: cumDistM[beginIdx],
-      speedLimitKmh,
-      // 'tagged' is a real posted OSM maxspeed; anything else is Valhalla's guess (de-emphasized in the UI).
-      isGuessed: edge.speed_type !== 'tagged',
-    });
-  });
-  profile.sort((a, b) => a.startM - b.startM);
-  return profile.length ? profile : null;
+  return { edges, sampled, cumDistM: cumulativeDistancesM(sampled) };
 }
 
-/** Fire-and-forget: fetches speed limits for the current route and stores them if it's still current. */
-function updateSpeedLimitProfileForRoute() {
+// One trace per trip object, shared by the selected route's profile/markers and its route-card signal count, so the
+// same route is never asked for twice. A failed attempt is forgotten so a later render can retry.
+const tripTraceCache = new WeakMap();
+function traceAttributesForTrip(trip, coords) {
+  if (!trip) return fetchTraceAttributes(coords);
+  let pending = tripTraceCache.get(trip);
+  if (!pending) {
+    pending = fetchTraceAttributes(coords);
+    tripTraceCache.set(trip, pending);
+    pending.catch(() => tripTraceCache.delete(trip));
+  }
+  return pending;
+}
+
+function signalsFromTrace(trace, totalDistM) {
+  return extractRouteSignals(trace.edges, trace.sampled, trace.cumDistM, {
+    totalDistM,
+    mergeM: CONFIG.SIGNAL_MERGE_M,
+    edgeTrimM: CONFIG.SIGNAL_EDGE_TRIM_M,
+  });
+}
+
+/** Fire-and-forget: fetches speed limits and traffic signals for the current route and stores them if it's still current. */
+function updateRouteAttributesForRoute(trip) {
   const myRoute = state.route;
-  fetchSpeedLimitProfile(myRoute.coords)
-    .then((profile) => {
+  traceAttributesForTrip(trip, myRoute.coords)
+    .then((trace) => {
       if (state.route !== myRoute || state.travelMode !== 'drive') return; // stale
-      myRoute.speedLimitProfile = profile;
+      myRoute.speedLimitProfile = buildSpeedLimitProfile(trace.edges, trace.cumDistM);
+      myRoute.signals = signalsFromTrace(trace, myRoute.totalDistM);
+      paintRouteSignals(myRoute.signals);
     })
     .catch((err) => {
-      resolverDebugLog(`Speed limits: failed to fetch — ${err.message}`, 'warn');
+      resolverDebugLog(`Route attributes (speed limits, signals): failed to fetch — ${err.message}`, 'warn');
     });
 }
 
@@ -5645,6 +5753,50 @@ function paintRouteOptionCards(trafficTimes) {
   if (activeTrafficTimeS != null && activeTrip && !state.navigating) {
     el.sheetSummary.textContent = `${formatDistance(activeTrip.summary.length * 1000)} · ~${formatDuration(activeTrafficTimeS)} in traffic`;
   }
+  paintSignalChips(); // counts already known for these trips survive this repaint...
+  refreshRouteOptionSignalCounts(); // ...and any trip still missing one gets fetched
+}
+
+/** Drive only: adds "N signals" (plus "Fewest" on the lowest, when options differ) to each route card whose count is
+ * known. Idempotent, so a repaint or a late-arriving count can simply call it again. */
+function paintSignalChips() {
+  if (state.travelMode !== 'drive') return;
+  const options = state.routeOptions;
+  const fewest = fewestSignalIndexes(options.map((t) => (Number.isInteger(t.signalCount) ? t.signalCount : null)));
+  [...el.routeOptionsRow.children].forEach((card, i) => {
+    const previous = card.querySelector('.route-option-signals');
+    if (previous) previous.remove();
+    const n = options[i] && options[i].signalCount;
+    if (!Number.isInteger(n)) return;
+    if (!card.dataset.baseLabel) card.dataset.baseLabel = card.getAttribute('aria-label') || '';
+    const label = `${n} traffic signal${n === 1 ? '' : 's'}${fewest.has(i) ? ', fewest' : ''}`;
+    card.setAttribute('aria-label', card.dataset.baseLabel ? `${card.dataset.baseLabel}, ${label}` : label);
+    const chip = document.createElement('div');
+    chip.className = 'route-option-signals';
+    chip.textContent = `${n} signal${n === 1 ? '' : 's'}`;
+    if (fewest.has(i)) {
+      const badge = document.createElement('span');
+      badge.textContent = 'Fewest';
+      chip.appendChild(badge);
+    }
+    card.appendChild(chip);
+  });
+}
+
+/** Fetches the signal count of every drive route option that lacks one (one /trace_attributes each, shared with the
+ * selected route's own lookup via tripTraceCache). Best-effort: no count just means no chip. */
+function refreshRouteOptionSignalCounts() {
+  if (state.travelMode !== 'drive') return;
+  const options = state.routeOptions;
+  options.forEach((trip) => {
+    if (Number.isInteger(trip.signalCount)) return;
+    traceAttributesForTrip(trip, decodeTripCoords(trip))
+      .then((trace) => {
+        trip.signalCount = signalsFromTrace(trace, trip.summary.length * 1000).length;
+        if (state.routeOptions === options) paintSignalChips(); // else stale: options were replaced meanwhile
+      })
+      .catch(() => {});
+  });
 }
 
 /** Populates the route-option card(s) and the map's gray alternate lines. Hides both only when
@@ -5729,12 +5881,14 @@ async function renderRoute(trip, { fitView = true, stops = [] } = {}) {
   state.spokenNear = new Set();
   state.spokenContinue = new Set();
   state.spokenInclines = new Set();
+  state.spokenSignals = new Set();
   state.currentManeuverIdx = 0; // new maneuver array, entirely new startDistM boundaries — see updateActiveManeuver
   state.arrivedAnnounced = false;
   resetTrafficTracking(); // a (re)planned route invalidates any prior traffic sampling/cadence
 
   await awaitMapLoad();
   map.getSource('route').setData(built.lineFeature);
+  paintRouteSignals(null); // the previous route's signals must not linger while this route's are fetched
   // Clears a stale transit line, since nothing else on the drive/walk path touches this source.
   map.getSource('transit-route').setData(emptyFeatureCollection());
   clearTraveledRouteSegment(); // a fresh/rerouted trip starts with nothing "already driven" yet
@@ -5757,7 +5911,7 @@ async function renderRoute(trip, { fitView = true, stops = [] } = {}) {
 
   if (state.travelMode === 'walk') updateElevationProfileForRoute();
   else hideElevationProfile();
-  if (state.travelMode === 'drive') updateSpeedLimitProfileForRoute();
+  if (state.travelMode === 'drive') updateRouteAttributesForRoute(trip);
 
   // Persists the route so a killed/reloaded tab can restore it. Non-fatal if it fails.
   try {
@@ -6418,6 +6572,7 @@ async function renderTransitRoute(itinerary) {
 
   await awaitMapLoad();
   map.getSource('route').setData(emptyFeatureCollection()); // clear any driving route
+  paintRouteSignals(null);
   // Alternates/traffic overlays live on their own sources — clear them too or they'd stay visible.
   map.getSource('route-alternates').setData(emptyFeatureCollection());
   map.getSource('route-traffic').setData(emptyFeatureCollection());
@@ -6647,6 +6802,7 @@ function cancelPlannedRoute() {
   state.from = null;
   state.to = null;
   map.getSource('route').setData(emptyFeatureCollection());
+  paintRouteSignals(null);
   map.getSource('transit-route').setData(emptyFeatureCollection());
   map.getSource('route-alternates').setData(emptyFeatureCollection());
   map.getSource('route-traffic').setData(emptyFeatureCollection()); // its own source, painted over 'route' — must be cleared separately
@@ -7179,6 +7335,46 @@ function checkInclineAnnouncement(traveledM) {
   speak(phrase, { queue: true });
 }
 
+/** Drive only. The on-screen row in the turn banner always follows the next signal; the spoken heads-up is the part the
+ * "Traffic signal voice alerts" setting controls. */
+function updateSignalAlerts(traveledM) {
+  const signals = state.travelMode === 'drive' && state.route && state.route.signals;
+  const next = signals ? nextSignalAhead(signals, traveledM) : null;
+  const distM = next ? next.distAlongM - traveledM : null;
+  if (next && distM <= CONFIG.SIGNAL_VISUAL_RANGE_M) {
+    el.navBannerSignalText.textContent = `Traffic signal in ${formatDistance(distM)}`;
+    el.navBannerSignal.classList.remove('hidden');
+  } else {
+    el.navBannerSignal.classList.add('hidden');
+  }
+  if (signals) checkSignalAnnouncement(traveledM);
+}
+
+/** Speaks one heads-up per signal (or per close group of them), queued behind any turn cue, skipped when a turn cue at
+ * the same junction already covers it. A no-op when the setting is off; voice mode off is handled by speak() itself. */
+function checkSignalAnnouncement(traveledM) {
+  if (!signalVoiceAlertsEnabled || !state.route.signals.length) return;
+  const maneuvers = state.route.maneuvers;
+  const nextIdx = state.currentManeuverIdx + 1;
+  const due = dueSignalAnnouncement(state.route.signals, traveledM, state.spokenSignals, {
+    leadM: dynamicVoiceLeadM(CONFIG.SIGNAL_LEAD_TIME_S, CONFIG.SIGNAL_LEAD_MIN_M, CONFIG.SIGNAL_LEAD_MAX_M),
+    minSpokenM: CONFIG.SIGNAL_MIN_SPOKEN_M,
+    groupM: CONFIG.SIGNAL_GROUP_M,
+    turnSuppressM: CONFIG.SIGNAL_TURN_SUPPRESS_M,
+    nextManeuverDistM: nextIdx < maneuvers.length ? maneuvers[nextIdx].startDistM - traveledM : null,
+  });
+  if (!due) return;
+  due.keys.forEach((k) => state.spokenSignals.add(k));
+  if (!due.speak) {
+    resolverDebugLog(`Voice: traffic signal ${Math.round(due.distM)}m ahead handled silently (too close, or the next turn cue covers it).`);
+    return;
+  }
+  const lead = formatDistanceForSpeech(due.distM);
+  const phrase = due.count > 1 ? `${due.count} traffic signals ahead in ${lead}.` : `Traffic signal ahead in ${lead}.`;
+  resolverDebugLog(`Voice: ${due.count} traffic signal(s), first ${Math.round(due.distM)}m ahead — announcing "${phrase}"`);
+  speak(phrase, { queue: true });
+}
+
 /** Triggers a reroute once continuously off-route for DEVIATION_DURATION_MS; resets instantly
  * once back within threshold, so brief GPS noise never fires a spurious reroute. */
 function checkDeviation(offsetM, currentLngLat) {
@@ -7314,6 +7510,7 @@ function onPositionUpdate(pos) {
   updateSpeedLimitSign(traveledM);
 
   updateActiveManeuver(traveledM, lngLat);
+  updateSignalAlerts(traveledM);
   checkDeviation(offsetM, lngLat);
   maybeCheckTraffic(traveledM);
   resaveNavigatingTripThrottled();
@@ -7490,6 +7687,7 @@ async function startNavigation({ resuming = false } = {}) {
     state.spokenNear = new Set();
     state.spokenContinue = new Set();
     state.spokenInclines = new Set();
+    state.spokenSignals = new Set();
     state.currentManeuverIdx = 0; // covers the resume-after-reload path, which sets state.route directly without going through renderRoute
     state.arrivedAnnounced = false;
     state.arrivalCandidateStreak = 0;
@@ -7613,6 +7811,7 @@ function endNavigation({ showSummary = false, arrived = false } = {}) {
   state.lastTrafficRerouteAt = null; // not reset by resetTrafficTracking itself, see its own comment
 
   el.navBanner.classList.add('hidden');
+  el.navBannerSignal.classList.add('hidden');
   el.navSpeedRow.classList.add('hidden');
   refreshWeatherBadge(); // re-evaluate now state.navigating is false — shows a place card's weather if one's still open, else hides
   el.endNavBtn.classList.add('hidden');
@@ -7978,6 +8177,7 @@ function endTransitNavigation({ arrived = false } = {}) {
   else if ('speechSynthesis' in window) window.speechSynthesis.cancel();
 
   el.navBanner.classList.add('hidden');
+  el.navBannerSignal.classList.add('hidden');
   el.navSpeedRow.classList.add('hidden');
   el.boardConfirmBtn.classList.add('hidden');
   el.endNavBtn.classList.add('hidden');
@@ -8118,6 +8318,7 @@ if (shareTargetText) {
 
         await awaitMapLoad();
         map.getSource('route').setData(state.route.lineFeature);
+        paintRouteSignals(state.route.signals); // only present if this trip was saved after its signals resolved
         const bounds = state.route.coords.reduce(
           (b, c) => b.extend(c),
           new maplibregl.LngLatBounds(state.route.coords[0], state.route.coords[0]),

@@ -131,6 +131,17 @@ export const CONFIG = {
   INCLINE_LEAD_MIN_M: 15,
   INCLINE_LEAD_MAX_M: 80,
 
+  // --- Traffic signals (drive only; read from Valhalla's /trace_attributes, see lib/route-signals.js) ----
+  SIGNAL_MERGE_M: 25,          // signals closer than this along the route count as one (dual carriageways, double flags)
+  SIGNAL_EDGE_TRIM_M: 30,      // signals this close to the start or the destination are dropped
+  SIGNAL_VISUAL_RANGE_M: 300,  // the banner row appears once the next signal is this close
+  SIGNAL_LEAD_TIME_S: 10,      // spoken heads-up lead, scaled by current speed like the turn cues...
+  SIGNAL_LEAD_MIN_M: 80,       // ...but never earlier than this far out...
+  SIGNAL_LEAD_MAX_M: 250,      // ...nor later than this
+  SIGNAL_MIN_SPOKEN_M: 20,     // closer than this, a spoken cue would land after the signal: stay silent
+  SIGNAL_GROUP_M: 150,         // signals within this of each other are announced together ("3 traffic signals ahead")
+  SIGNAL_TURN_SUPPRESS_M: 60,  // no spoken cue when the next turn is within this of the signal: that cue covers it
+
   // Camera behaviour while auto-following during navigation.
   NAV_ZOOM: 17,
   NAV_PITCH: 45,
