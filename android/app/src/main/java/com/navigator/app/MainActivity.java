@@ -131,10 +131,15 @@ public class MainActivity extends BridgeActivity {
   // fight Android's real process/Doze management, it just stops our own
   // WebView from adding an extra freeze of its own. Voice guidance and
   // navigation keep working in the background as a result.
+  //
+  // Only while a trip is active, though (`navigating`, set by NavPipPlugin from app.js's startNavigation /
+  // startTransitNavigation). Un-pausing unconditionally kept every timer and any idle location watch running after the
+  // user had simply put the app away, which drains the battery for nothing; outside a trip the WebView now pauses like
+  // any other app's does.
   @Override
   public void onPause() {
     super.onPause();
-    if (getBridge() != null && getBridge().getWebView() != null) {
+    if (navigating && getBridge() != null && getBridge().getWebView() != null) {
       getBridge().getWebView().onResume();
     }
   }

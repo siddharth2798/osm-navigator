@@ -1,6 +1,11 @@
 // Service worker: makes the app installable and lets the map work offline,
 // using two caches — the static app shell, and map tiles.
-const SHELL_CACHE_NAME = 'navigator-shell-v120';
+// SHELL_BUILD is a hash of every file in SHELL_FILES below, and the shell cache is named after it. Change any of those
+// files and this value has to change, which changes sw.js, which is what makes a browser install the new worker and
+// refetch the files — so a forgotten manual version bump can no longer leave visitors on stale code. Never edit it by
+// hand: run `npm run sw:hash` (tests/sw-shell.test.js fails while it is out of date).
+const SHELL_BUILD = 'a6b02a9e57e5';
+const SHELL_CACHE_NAME = `navigator-shell-${SHELL_BUILD}`;
 const TILE_CACHE_NAME = 'offline-tiles'; // keep in sync with CONFIG.TILE_CACHE_NAME in config.js — explicit downloads only, never auto-evicted
 // Tiles from ordinary browsing (not an explicit download) go in this
 // separate, size-capped cache so they can't crowd out downloaded areas.
@@ -23,10 +28,27 @@ const SHELL_FILES = [
   './native-audio-focus.js',
   './native-back.js',
   './native-pip.js',
+  // ES modules that app.js and spots.js import; without them an offline cold start cannot load the module graph.
+  './lib/bounded-cache.js',
+  './lib/collections.js',
+  './lib/dialog-focus.js',
+  './lib/format-utils.js',
+  './lib/google-maps-url.js',
+  './lib/kochi-geo.js',
+  './lib/limiter.js',
+  './lib/stop-drag-utils.js',
+  './lib/suggestion-a11y.js',
+  './lib/sw-update.js',
+  './lib/text-utils.js',
+  './lib/transit-labels.js',
   './vendor/open-location-code.js',
   './vendor/capacitor-core.js',
   './vendor/capacitor-text-to-speech.js',
   './vendor/capacitor-app.js',
+  // Transit data app.js fetches when planning a Kochi metro / water metro / feeder-bus trip.
+  './vendor/kochi-metro.json',
+  './vendor/kochi-water-metro.json',
+  './vendor/kochi-feeder-bus.json',
   './manifest.json',
   './icons/icon.svg',
 ];
@@ -63,9 +85,15 @@ async function trimIncidentalTileCache(cache) {
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
 
+  // /api/* is same-origin, so without this it falls into the cache-first branch below. Nothing writes API
+  // responses into the shell cache today, but a stale match would hide a keyword change or a 401. Always the network.
+  if (url.origin === self.location.origin && url.pathname.startsWith('/api/')) return;
+
   if (url.origin === self.location.origin) {
-    // App shell: cache-first, network fallback (works fully offline once installed).
-    event.respondWith(caches.match(event.request).then((cached) => cached || fetch(event.request)));
+    // App shell: cache-first, network fallback (works fully offline once installed). A page navigation ignores the
+    // query string, so `/?share=…` / `/?text=…` (the share target) opens the cached app instead of needing the network.
+    const matchOptions = event.request.mode === 'navigate' ? { ignoreSearch: true } : undefined;
+    event.respondWith(caches.match(event.request, matchOptions).then((cached) => cached || fetch(event.request)));
     return;
   }
 
@@ -87,8 +115,9 @@ self.addEventListener('fetch', (event) => {
       // handles a failed tile by leaving that patch of map blank.
       const response = await fetch(event.request);
       if (response && response.ok) {
-        incidentalCache.put(event.request, response.clone());
-        trimIncidentalTileCache(incidentalCache); // fire-and-forget — doesn't need to block the response
+        // waitUntil keeps the worker alive until the write finishes; a bare, un-awaited put() can be cut off when the
+        // worker is stopped right after responding. The response itself is not held up.
+        event.waitUntil(incidentalCache.put(event.request, response.clone()).then(() => trimIncidentalTileCache(incidentalCache)).catch(() => {}));
       }
       return response;
     })());

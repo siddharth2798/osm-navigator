@@ -27,3 +27,6 @@ seeds/*.local.sql
 places.json
 places.csv
 link.txt
+
+# JetBrains IDE metadata (machine-specific; includes a multi-thousand-line device cache)
+.idea/

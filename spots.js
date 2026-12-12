@@ -8,7 +8,7 @@ import { CONFIG } from './config.js';
 import { formatDistance } from './lib/format-utils.js';
 import { isSafeHttpUrl } from './lib/text-utils.js';
 import {
-  bboxAround, googleMapsSpotUrl, haversineM, matchCollection, SPOT_LIMITS, validateSpotDraft,
+  bboxAround, googleMapsSpotUrl, haversineM, matchCollection, safeColor, SPOT_LIMITS, validateSpotDraft,
 } from './lib/collections.js';
 
 const UNLOCKED_STORAGE_KEY = 'navigator-spots-unlocked'; // { [collectionId]: { key, title, icon, color } }
@@ -120,7 +120,8 @@ export function createSpots(deps) {
   async function fetchCollection(id, key) {
     try {
       const r = await api(`/api/spots/collection?c=${encodeURIComponent(id)}`, { key });
-      return r.ok ? r.data : null;
+      // The colour lands in SVG attributes and style properties: never trust it beyond a plain hex value.
+      return r.ok ? { ...r.data, color: safeColor(r.data.color) } : null;
     } catch {
       return null;
     }
@@ -930,7 +931,7 @@ export function createSpots(deps) {
       const open = el('button', 'spots-unlocked-open');
       open.type = 'button';
       const icon = el('span', 'spots-unlock-icon', saved.icon || '📍');
-      icon.style.background = saved.color || DEFAULT_COLOR;
+      icon.style.background = safeColor(saved.color); // from localStorage, so re-validated
       open.append(icon, el('span', null, saved.title || id));
       open.addEventListener('click', async () => {
         const details = await fetchCollection(id, saved.key);

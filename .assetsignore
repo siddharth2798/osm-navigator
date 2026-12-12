@@ -25,6 +25,8 @@ package-lock.json
 # accidentally publish it as a static asset.
 .wrangler/
 .dev.vars
+.env
+.env.*
 
 # worker.js is bundled directly via wrangler.jsonc's "main" field, and
 # functions/ is server-side source (a Pages Functions entry point) — neither
@@ -49,3 +51,18 @@ functions/
 # D1 migrations and the seed template are deploy-time inputs, not static site files.
 migrations/
 seeds/
+
+# The owner's private place lists (the keyword-protected collection's data) live in the repo root while
+# importing. They are gitignored but still sit in this directory, and wrangler uploads every file here that this
+# list does not exclude — so without these lines `wrangler deploy` publishes them at /places.json etc., which
+# bypasses the collection keyword. tests/assetsignore.test.js fails if any of these lines go missing.
+places.json
+places.csv
+link.txt
+
+# Editor and OS metadata, and repo-internal folders the app never loads at runtime.
+.idea/
+.DS_Store
+.github/
+tests/
+scripts/

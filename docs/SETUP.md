@@ -13,7 +13,7 @@ python3 -m http.server 8080
 
 ## Running the tests
 
-`npm test` runs a Node-native (`node:test`) unit suite against `lib/*.js` — the pure logic and Cloudflare-Worker-side proxy modules extracted out of `app.js` so they're testable without a browser (see the top of each `tests/*.test.js` file for what it covers). No dependencies beyond Node itself. There's no browser/UI test layer — manually verify in a real browser after any change, per "Running it locally" above.
+`npm test` runs a Node-native (`node:test`) unit suite against `lib/*.js` — the pure logic and Cloudflare-Worker-side proxy modules extracted out of `app.js` so they're testable without a browser — plus guards for deployment mistakes (what `.assetsignore` must exclude, the service worker's precache list and hash). It needs Node 22.13+ (the API tests run the real SQL on Node's built-in `node:sqlite`). No other dependencies. GitHub Actions runs it before every release build. There's no browser/UI test layer — manually verify in a real browser after any change, per "Running it locally" above.
 
 ## Configuring your own services
 
@@ -53,7 +53,7 @@ Redeploy with `wrangler deploy` again — **`wrangler.jsonc`'s `"name"` must kee
 ### Other things worth knowing
 
 - **`_headers`** (honored by Cloudflare Pages and Workers static assets) sets cache-control so app files revalidate instead of going stale, plus baseline security headers (CSP, X-Frame-Options). GitHub Pages doesn't support this file.
-- **Service worker versioning**: bump `SHELL_CACHE_NAME` in `sw.js` whenever you change a precached file, so returning visitors fetch the new version. The offline tile cache is separate and never purged this way — see [Troubleshooting](TROUBLESHOOTING.md) if a PWA update looks stale.
+- **Service worker versioning is automatic**: `SHELL_BUILD` in `sw.js` is a hash of every file the service worker precaches, and the shell cache is named after it, so a returning visitor fetches the new version whenever any of those files changed. After editing `index.html`, `app.js`, `style.css`, a `lib/` module or any other precached file, run `npm run sw:hash` (`npm test` fails with that instruction if you forget). The page also reloads itself once when an update lands, but only at the very start of a visit and never during a trip. Adding a new module that `app.js` imports? Add it to `SHELL_FILES` in `sw.js` too — a test checks this. The offline tile cache is separate and never purged this way — see [Troubleshooting](TROUBLESHOOTING.md).
 - **Resolving a `maps.app.goo.gl` short link needs a small server-side hop** — a browser can't read a cross-origin redirect's target itself. Supported on both a plain Worker (`worker.js`) and Cloudflare Pages (`functions/api/resolve-maps-url.js`), sharing logic in `lib/resolve-maps-url.js`. Not available on GitHub Pages — full `google.com/maps` links still work everywhere since those already carry coordinates.
 - **EV charging details need the same server-side hop**, for a different reason: keeping the Open Charge Map API key out of `config.js` rather than a CORS limitation. Same dual Worker/Pages support (`lib/opencharge-poi.js`), same GitHub Pages limitation.
 - **Self-hosted Valhalla uses the same pattern** to keep a personal routing server's address out of `config.js` (`lib/valhalla-proxy.js`, `/api/valhalla-route`, `/api/valhalla-height`, `/api/valhalla-trace_attributes`) — falls straight through to `VALHALLA_URL` on GitHub Pages, since there's no server-side hop available there.

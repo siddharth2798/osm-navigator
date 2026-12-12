@@ -49,6 +49,19 @@ test('!3d/!4d coordinates are matched against the whole original blob, not just 
   assert.equal(result.lon, 76.25);
 });
 
+test('rejects non-web protocols that merely carry a Google hostname (javascript:, data:, file:, ftp:)', () => {
+  // `new URL('javascript://www.google.com/maps/…')` has hostname www.google.com; the %0A newline ends the "comment".
+  assert.equal(parseGoogleMapsUrl('javascript://www.google.com/maps/@10.1,76.2,15z%0Aalert(document.domain)'), null);
+  assert.equal(parseGoogleMapsUrl('JAVASCRIPT://www.google.com/maps/place/X/@10.1,76.2,15z'), null);
+  assert.equal(parseGoogleMapsUrl('data://www.google.com/maps/@10.1,76.2,15z'), null);
+  assert.equal(parseGoogleMapsUrl('file://www.google.com/maps/@10.1,76.2,15z'), null);
+  assert.equal(parseGoogleMapsUrl('ftp://www.google.com/maps/@10.1,76.2,15z'), null);
+  // ...while ordinary http/https links still parse, including plain-http and a link inside shared text.
+  assert.ok(parseGoogleMapsUrl('https://www.google.com/maps/@10.1,76.2,15z'));
+  assert.ok(parseGoogleMapsUrl('http://www.google.com/maps/@10.1,76.2,15z'));
+  assert.ok(parseGoogleMapsUrl('Some Cafe\nhttps://maps.google.com/maps/place/Some+Cafe/@10.1,76.2,15z'));
+});
+
 test('GOOGLE_MAPS_HOSTS contains exactly the expected set of hostnames', () => {
   assert.deepEqual([...GOOGLE_MAPS_HOSTS].sort(), ['goo.gl', 'google.com', 'maps.app.goo.gl', 'maps.google.com', 'www.google.com'].sort());
 });

@@ -6,14 +6,33 @@ on:
   workflow_dispatch: # Allows you to trigger it manually for testing
 
 jobs:
+  # Runs the unit tests first; the release job below only starts if they pass (`needs: test`).
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22 # @capacitor/cli 8.x requires >=22 (and node:sqlite, used by the API tests, needs 22.13+)
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Run unit tests
+        run: npm test
+
   create-release:
     runs-on: ubuntu-latest
+    needs: test
     permissions:
       contents: write # Required for GitHub Actions to create a release
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0 # Required so gh release's --generate-notes can diff against the previous tag
 
@@ -26,7 +45,7 @@ jobs:
           echo "date=$(date +'%Y-%m-%d')" >> "$GITHUB_OUTPUT"
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 22 # @capacitor/cli 8.x requires >=22
 
@@ -37,7 +56,7 @@ jobs:
         run: npm run cap:sync
 
       - name: Set up JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '21' # @capacitor/android 8.x's own build.gradle requires Java 21 source/target compatibility
@@ -46,7 +65,7 @@ jobs:
         uses: android-actions/setup-android@v4.0.2 # v3 asks for the removed "tools" package and fails (fixed in 4.0.2)
 
       - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v5
 
       # Only present on this repo (not on a fork) — see the "Building a
       # signed APK in CI" section of the README for how to add these.

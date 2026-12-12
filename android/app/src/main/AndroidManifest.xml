@@ -1,8 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
+    <!-- allowBackup is off: the app's WebView storage holds saved places, the in-progress trip and the keywords of any
+         secret maps that were unlocked, and with backup on all of it is copied to the user's Google account and to any
+         device they transfer to. Nothing here needs to survive a reinstall. -->
     <application
-        android:allowBackup="true"
+        android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:roundIcon="@mipmap/ic_launcher_round"
@@ -40,6 +44,15 @@
             </intent-filter>
 
         </activity>
+
+        <!-- The background-geolocation plugin declares its foreground service exported="true", so any other app on the
+             device could start or bind to it. The app only ever starts it itself (explicit intent, same process), so it
+             is overridden to not exported. -->
+        <service
+            android:name="com.equimaps.capacitor_background_geolocation.BackgroundGeolocationService"
+            android:exported="false"
+            tools:node="merge"
+            tools:replace="android:exported" />
 
         <provider
             android:name="androidx.core.content.FileProvider"

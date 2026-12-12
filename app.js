@@ -18,6 +18,11 @@ import { nearestKochiStation, findKochiTransferPoints as findKochiTransferPoints
 import { stopDragPromoteTarget } from './lib/stop-drag-utils.js';
 import { kochiItineraryBaseParts, buildTransitItineraryLabels } from './lib/transit-labels.js';
 import { createSpots } from './spots.js';
+import { updateAction } from './lib/sw-update.js';
+import { setBounded } from './lib/bounded-cache.js';
+import { createLimiter } from './lib/limiter.js';
+import { enhanceSuggestionList } from './lib/suggestion-a11y.js';
+import { manageDialogFocus } from './lib/dialog-focus.js';
 // Plus Code decoding is dynamically imported below — rarely needed, so skip loading it up front.
 
 // maplibregl and turf are loaded as plain <script> globals in index.html.
@@ -345,23 +350,6 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = CONFIG.FETCH_TIME
   }
 }
 
-/** Ensures calls are spaced at least `minIntervalMs` apart, chaining callers
- * onto a shared queue so concurrent calls don't race to read/write `lastCall`. */
-function createLimiter(minIntervalMs) {
-  let lastCall = 0;
-  let queue = Promise.resolve();
-  function wait() {
-    const myTurn = queue.then(async () => {
-      const remaining = lastCall + minIntervalMs - Date.now();
-      if (remaining > 0) await new Promise((r) => setTimeout(r, remaining));
-      lastCall = Date.now();
-    });
-    queue = myTurn;
-    return myTurn;
-  }
-  return wait;
-}
-
 /** Like formatDistance but spells out units for speechSynthesis ("m" is read as the letter). */
 function formatDistanceForSpeech(m) {
   if (m < 950) return `${Math.floor(m / 10) * 10} meters`;
@@ -506,7 +494,8 @@ function showStatus(message, type = 'info', opts = {}) {
     el.statusBanner.appendChild(btn);
   }
   if (!opts.sticky) {
-    statusTimer = setTimeout(clearStatus, opts.timeoutMs || (type === 'error' ? 8000 : 4000));
+    // A toast with a button or link needs time to be read AND used, so it lasts longer than a plain message.
+    statusTimer = setTimeout(clearStatus, opts.timeoutMs || ((opts.action || opts.link) ? 15000 : (type === 'error' ? 8000 : 4000)));
   }
 }
 function clearStatus() {
@@ -1061,7 +1050,12 @@ updateLocateBtnState(); // paints the default (following) icon on load
  * `silent` (used for auto-start on app open) skips enableDeviceOrientation
  * (gesture-gated on iOS) and all showStatus calls, so an unprompted
  * permission ask doesn't also nag with an error banner if declined. */
-async function startIdleLocationShare({ silent = false } = {}) {
+// The automatic on-open watch only has to put a dot on the map and bias search toward the user, so it asks for a coarse,
+// cached fix (network/cell, a fraction of GPS's battery cost). Tapping the locate button, and real navigation, still
+// use CONFIG.GEOLOCATION_OPTIONS (high accuracy).
+const IDLE_GEOLOCATION_OPTIONS = { ...CONFIG.GEOLOCATION_OPTIONS, enableHighAccuracy: false, maximumAge: 30000 };
+
+async function startIdleLocationShare({ silent = false, recenter = true } = {}) {
   if (state.idleLocationWatchId != null) return;
   if (!('geolocation' in navigator)) {
     resolverDebugLog(`startIdleLocationShare(silent=${silent}): no geolocation support in this browser/WebView.`, 'error');
@@ -1074,7 +1068,8 @@ async function startIdleLocationShare({ silent = false } = {}) {
   // but still needs the "turn on Location?" nudge if the OS service is off.
   if (isNativePlatform()) await ensureLocationEnabled();
   if (!silent) showStatus('Finding your location…', 'info');
-  let flownToOnce = false;
+  // `recenter: false` is a resume after the tab came back to the foreground: update the dot, but don't yank the map.
+  let flownToOnce = !recenter;
   state.idleLocationWatchId = navigator.geolocation.watchPosition(
     (pos) => {
       const lngLat = [pos.coords.longitude, pos.coords.latitude];
@@ -1106,12 +1101,29 @@ async function startIdleLocationShare({ silent = false } = {}) {
         );
       }
     },
-    CONFIG.GEOLOCATION_OPTIONS,
+    silent ? IDLE_GEOLOCATION_OPTIONS : CONFIG.GEOLOCATION_OPTIONS,
   );
 }
 
+// While the page is hidden there is nobody to show a dot to, so the idle watch is paused (and the marker kept) and
+// restarted, without recentering the map, when the page is visible again. Navigation has its own watch and is untouched.
+let idleWatchPausedForHidden = false;
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    if (state.idleLocationWatchId != null && !state.navigating && !state.transitTracking) {
+      navigator.geolocation.clearWatch(state.idleLocationWatchId);
+      state.idleLocationWatchId = null;
+      idleWatchPausedForHidden = true;
+    }
+  } else if (idleWatchPausedForHidden) {
+    idleWatchPausedForHidden = false;
+    if (!state.navigating && !state.transitTracking) startIdleLocationShare({ silent: true, recenter: false });
+  }
+});
+
 /** Stops the idle share — only called automatically when navigation starts (see startNavigation). */
 function stopIdleLocationShare() {
+  idleWatchPausedForHidden = false; // an explicit stop also cancels a pending resume
   if (state.idleLocationWatchId == null) return;
   navigator.geolocation.clearWatch(state.idleLocationWatchId);
   state.idleLocationWatchId = null;
@@ -1194,7 +1206,7 @@ async function fetchMapillaryImage(imageId) {
   const url = `https://graph.mapillary.com/${imageId}?access_token=${CONFIG.MAPILLARY_ACCESS_TOKEN}&fields=id,thumb_1024_url,sequence`;
   let res;
   try {
-    res = await fetch(url);
+    res = await fetchWithTimeout(url);
   } catch (err) {
     resolverDebugLog(`Mapillary: request failed for image ${imageId} — ${err.message}`, 'error');
     throw err;
@@ -1212,7 +1224,7 @@ async function findNearestMapillaryImage(lat, lon) {
     + `&fields=id,thumb_1024_url,sequence&closeto=${lon},${lat}&radius=${CONFIG.MAPILLARY_SEARCH_RADIUS_M}&limit=1`;
   let res;
   try {
-    res = await fetch(url);
+    res = await fetchWithTimeout(url);
   } catch (err) {
     resolverDebugLog(`Mapillary: nearest-image search failed for ${lat},${lon} — ${err.message}`, 'error');
     throw err;
@@ -1229,7 +1241,7 @@ async function findNearestMapillaryImage(lat, lon) {
 async function fetchMapillarySequenceIds(sequenceId) {
   const url = `https://graph.mapillary.com/image_ids?access_token=${CONFIG.MAPILLARY_ACCESS_TOKEN}&sequence_id=${sequenceId}`;
   try {
-    const res = await fetch(url);
+    const res = await fetchWithTimeout(url);
     if (!res.ok) {
       resolverDebugLog(`Mapillary: sequence lookup returned HTTP ${res.status} — prev/next won't be offered.`, 'warn');
       return []; // non-fatal: viewer just won't offer prev/next
@@ -1353,7 +1365,7 @@ function streetViewButton(lat, lon) {
 async function getTileUrlTemplate() {
   let res;
   try {
-    res = await fetch(CONFIG.MAP_STYLE_URL);
+    res = await fetchWithTimeout(CONFIG.MAP_STYLE_URL);
   } catch (err) {
     resolverDebugLog(`Offline download: could not reach the map style — ${err.message}`, 'error');
     throw new Error('Could not read the map style to find its tile URLs.');
@@ -1367,7 +1379,7 @@ async function getTileUrlTemplate() {
   if (!vectorSource) throw new Error('This map style has no vector tile source to download.');
   if (Array.isArray(vectorSource.tiles) && vectorSource.tiles.length) return vectorSource.tiles[0];
   if (vectorSource.url) {
-    const tj = await fetch(vectorSource.url).then((r) => r.json());
+    const tj = await fetchWithTimeout(vectorSource.url).then((r) => r.json());
     if (Array.isArray(tj.tiles) && tj.tiles.length) return tj.tiles[0];
   }
   throw new Error('Could not determine the tile URL pattern for this map style.');
@@ -1604,6 +1616,8 @@ const nominatimLimiter = createLimiter(CONFIG.NOMINATIM_MIN_INTERVAL_MS);
 // Session-only cache keyed by normalized query text: re-searching something
 // already looked up this session returns instantly with no network call,
 // no rate-limit wait, and works even with no connection at all.
+// Each in-memory cache below keeps at most this many entries (oldest evicted first); see lib/bounded-cache.js.
+const CACHE_MAX_ENTRIES = 200;
 const nominatimCache = new Map();
 
 function countryCodesParam() {
@@ -1611,8 +1625,10 @@ function countryCodesParam() {
 }
 
 /** Raw Nominatim /search call shared by every geocoding path, so fetch/error handling lives in one place. */
-async function nominatimSearch(qParam, extraParams = '') {
-  await nominatimLimiter();
+async function nominatimSearch(qParam, extraParams = '', { shouldAbort } = {}) {
+  // Superseded while queued: no request is made and no slot is used. [] is only ever seen by callers that are
+  // themselves stale (geocodeSearch checks, and never caches such a result).
+  if (!(await nominatimLimiter(shouldAbort))) return [];
   const url = `${CONFIG.NOMINATIM_URL}/search?format=jsonv2&limit=10&q=${encodeURIComponent(qParam)}${countryCodesParam()}${extraParams}`;
   let res;
   try {
@@ -1948,7 +1964,7 @@ async function categorySearchNear(tag, lat, lon) {
     if (CONFIG.OPENCHARGEMAP_ENABLED) {
       const results = await fetchNearbyChargingStations(lat, lon);
       if (results) {
-        categorySearchCache.set(cacheKey, results);
+        setBounded(categorySearchCache, cacheKey, results, CACHE_MAX_ENTRIES);
         return results;
       }
       // results === null: fetchNearbyChargingStations already logged why — fall through to OSM below.
@@ -1957,15 +1973,15 @@ async function categorySearchNear(tag, lat, lon) {
     }
   }
   for (const radiusDeg of [CONFIG.GEOCODE_NEAR_RADIUS_DEG_DEFAULT, CONFIG.GEOCODE_NEAR_RADIUS_DEG_WIDE]) {
-    const rawResults = await nominatimSearch(`[${tag}]`, viewboxParam(lat, lon, radiusDeg) + '&extratags=1');
+    const rawResults = await nominatimSearch(`[${tag}]`, viewboxParam(lat, lon, radiusDeg) + '&extratags=1');  // category search is not part of the typing path, so no shouldAbort
     if (rawResults.length) {
       const results = dedupeSameNamedNearbyResults(rawResults);
-      categorySearchCache.set(cacheKey, results);
+      setBounded(categorySearchCache, cacheKey, results, CACHE_MAX_ENTRIES);
       return results;
     }
   }
   const tomtomResults = await tomtomCategorySearchNear(tag, lat, lon);
-  categorySearchCache.set(cacheKey, tomtomResults);
+  setBounded(categorySearchCache, cacheKey, tomtomResults, CACHE_MAX_ENTRIES);
   return tomtomResults;
 }
 
@@ -2099,14 +2115,15 @@ async function fetchWeather(lat, lon, force = false) {
   const cacheKey = weatherCacheKey(lat, lon);
   if (!force && weatherCache.has(cacheKey)) return weatherCache.get(cacheKey);
   try {
-    const res = await fetchWithTimeout(`https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&current=temperature_2m,weather_code,is_day`);
+    // Two decimals (~1 km) is all a town's weather needs, and sends a third party a lot less than a live GPS fix.
+    const res = await fetchWithTimeout(`https://api.open-meteo.com/v1/forecast?latitude=${lat.toFixed(2)}&longitude=${lon.toFixed(2)}&current=temperature_2m,weather_code,is_day`);
     if (!res.ok) throw new Error('bad status');
     const data = await res.json();
     const result = {
       tempC: Math.round(data.current.temperature_2m),
       emoji: weatherEmojiForCode(data.current.weather_code, data.current.is_day),
     };
-    weatherCache.set(cacheKey, result);
+    setBounded(weatherCache, cacheKey, result, CACHE_MAX_ENTRIES);
     return result;
   } catch (err) {
     resolverDebugLog(`Weather: request failed for ${lat.toFixed(2)},${lon.toFixed(2)} — ${err.message}`, 'error');
@@ -2562,7 +2579,10 @@ function appendResolverDebugLine(entry) {
 }
 function resolverDebugLog(message, kind = '') {
   if (resolverDebugStartTs == null) resolverDebugStartTs = Date.now();
-  nativeConsole.log('[resolver]', message);
+  // The console (mirrored to logcat in the Android shell) only gets these lines in Debug mode, plus errors: the
+  // messages can contain search text and coordinates. The in-memory history below is still kept either way, so the
+  // debug panel can show what happened after the fact.
+  if (resolverDebugEnabled || kind === 'error') nativeConsole.log('[resolver]', message);
   // Recorded unconditionally, Debug mode on or off — see resolverDebugHistory above.
   const entry = { text: `[+${Date.now() - resolverDebugStartTs}ms] ${message}`, kind };
   resolverDebugHistory.push(entry);
@@ -2760,12 +2780,13 @@ function resolveCurrentLocationAnchor() {
 
 /** "EV charging near Gateway of India" → geocode the anchor, then search around it. "near me"/"near here"
  * special-cases to a live GPS fix instead, since Nominatim can't geocode the literal word "me". */
-async function geocodeNear(subject, anchorQuery) {
+async function geocodeNear(subject, anchorQuery, shouldAbort) {
   let anchor;
   if (NEAR_ME_KEYWORDS.has(anchorQuery.trim().toLowerCase())) {
     anchor = await resolveCurrentLocationAnchor(); // throws its own message on failure
   } else {
-    const anchorResults = await nominatimSearch(anchorQuery);
+    const anchorResults = await nominatimSearch(anchorQuery, '', { shouldAbort });
+    if (!anchorResults.length && shouldAbort && shouldAbort()) return []; // abandoned, not a genuine miss
     if (!anchorResults.length) throw new Error(`Could not find "${anchorQuery}" to search near.`);
     anchor = anchorResults[0];
   }
@@ -2776,7 +2797,7 @@ async function geocodeNear(subject, anchorQuery) {
     if (results.length) return results;
   }
   // Fall back to a bounded free-text search — less reliable than the tag search, but still better than unconstrained.
-  return nominatimSearch(subject, viewboxParam(anchor.lat, anchor.lon, CONFIG.GEOCODE_NEAR_RADIUS_DEG_WIDE));
+  return nominatimSearch(subject, viewboxParam(anchor.lat, anchor.lon, CONFIG.GEOCODE_NEAR_RADIUS_DEG_WIDE), { shouldAbort });
 }
 
 /** Generates single-edit typo variants to retry when a search draws a blank: adjacent-letter transpositions
@@ -2863,7 +2884,7 @@ async function geocodeFuzzyFallback(query, shouldAbort) {
     if (tried.has(key)) continue;
     tried.add(key);
     if (++attempts > TYPO_FALLBACK_MAX_ATTEMPTS) break;
-    const results = await nominatimSearch(candidate);
+    const results = await nominatimSearch(candidate, '', { shouldAbort });
     if (!results.length) continue;
     const ranked = rankBySimilarity(results, query);
     const score = similarityScore(query, ranked[0].label);
@@ -2894,14 +2915,14 @@ async function geocodeSearch(query, opts = {}) {
     results = nominatimCache.get(cacheKey);
   } else {
     if (nearMatch) {
-      results = await geocodeNear(nearMatch[1].trim(), nearMatch[2].trim());
+      results = await geocodeNear(nearMatch[1].trim(), nearMatch[2].trim(), opts.shouldAbort);
     } else if (categoryTag) {
       // Same tag+proximity search "near X" uses (geocodeNear/categorySearchNear), anchored to the live fix.
       const liveLngLat = currentLiveLngLat();
       results = liveLngLat ? await categorySearchNear(categoryTag, liveLngLat[1], liveLngLat[0]) : [];
-      if (!results.length) results = await nominatimSearch(trimmed); // no live fix yet, or nothing tagged nearby
+      if (!results.length) results = await nominatimSearch(trimmed, '', { shouldAbort: opts.shouldAbort }); // no live fix yet, or nothing tagged nearby
     } else {
-      results = await nominatimSearch(trimmed);
+      results = await nominatimSearch(trimmed, '', { shouldAbort: opts.shouldAbort });
     }
 
     // Fuzzy fallback only applies to a plain place-name search — "near X" already does its own two-step lookup.
@@ -2911,8 +2932,10 @@ async function geocodeSearch(query, opts = {}) {
       ({ results, aborted } = await geocodeFuzzyFallback(trimmed, opts.shouldAbort));
     }
 
+    // Abandoned mid-flight (the limiter skipped it): [] here means "never asked", not "nothing found".
+    if (opts.shouldAbort && opts.shouldAbort()) aborted = true;
     // Don't cache an aborted attempt as [] — it stopped early, it didn't genuinely come up empty.
-    if (!aborted && !skipCache) nominatimCache.set(cacheKey, results);
+    if (!aborted && !skipCache) setBounded(nominatimCache, cacheKey, results, CACHE_MAX_ENTRIES);
   }
 
   // Bias plain-text results toward the user's current position, closest first (Nominatim's own ranking has no
@@ -3084,6 +3107,9 @@ function setupAutocomplete(inputEl, listEl, onSelect, opts = {}) {
   let debounceTimer = null;
   let seq = 0; // guards against out-of-order network responses
 
+  // Arrow keys / Enter / Escape and combobox + listbox roles for this field's results (lib/suggestion-a11y.js).
+  enhanceSuggestionList(inputEl, listEl, { hideList: () => hideSuggestionList(listEl) });
+
   inputEl.addEventListener('input', () => {
     onSelect(null);
     const query = inputEl.value.trim();
@@ -3218,14 +3244,16 @@ function renderEvDetailsPanel(label, evDetails) {
       return `<div class="ev-panel-connector"><div class="ev-panel-connector-type">${escapeHtml(c.type)}</div>${meta ? `<div class="ev-panel-connector-meta">${escapeHtml(meta)}</div>` : ''}</div>`;
     }).join('')
     : '<div class="ev-panel-connector">Connector details not reported</div>';
-  if (numberOfPoints) {
-    el.evDetailsPanelConnectors.innerHTML += `<div class="ev-panel-connector-meta" style="padding: 0 2px;">${numberOfPoints} charging point${numberOfPoints === 1 ? '' : 's'} total at this station</div>`;
+  // Open Charge Map data: coerce to a number so nothing but digits reaches innerHTML.
+  const pointTotal = Number(numberOfPoints);
+  if (Number.isFinite(pointTotal) && pointTotal > 0) {
+    el.evDetailsPanelConnectors.innerHTML += `<div class="ev-panel-connector-meta" style="padding: 0 2px;">${pointTotal} charging point${pointTotal === 1 ? '' : 's'} total at this station</div>`;
   }
 
   const operatorLines = [];
   if (operatorName) operatorLines.push(escapeHtml(operatorName));
   if (operatorPhone) operatorLines.push(escapeHtml(operatorPhone));
-  if (operatorWebsite && isSafeHttpUrl(operatorWebsite)) operatorLines.push(`<a href="${escapeHtml(operatorWebsite)}" target="_blank" rel="noopener">${escapeHtml(operatorWebsite)}</a>`);
+  if (operatorWebsite && isSafeHttpUrl(operatorWebsite)) operatorLines.push(`<a href="${escapeHtml(operatorWebsite)}" target="_blank" rel="noopener noreferrer">${escapeHtml(operatorWebsite)}</a>`);
   else if (operatorWebsite) operatorLines.push(escapeHtml(operatorWebsite));
   el.evDetailsPanelOperator.innerHTML = operatorLines.length ? operatorLines.map((l) => `<div>${l}</div>`).join('') : '<div>Not reported</div>';
 
@@ -4289,7 +4317,8 @@ async function renderSavedListDetail(listId) {
     body.className = 'saved-item-body';
     // A note holds the original Google Maps link, if the place came from one.
     body.innerHTML = `<div class="saved-item-title">${escapeHtml(splitPlaceLabel(fav.name).primary)}</div>`
-      + (fav.note ? `<a class="saved-item-link" href="${escapeHtml(fav.note)}" target="_blank" rel="noopener">View on Google Maps ↗</a>` : '');
+      // isSafeHttpUrl too: notes saved before the parser rejected non-web protocols may still hold a javascript: link.
+      + (fav.note && isSafeHttpUrl(fav.note) ? `<a class="saved-item-link" href="${escapeHtml(fav.note)}" target="_blank" rel="noopener noreferrer">View on Google Maps ↗</a>` : '');
     body.addEventListener('click', (e) => {
       if (e.target.closest('.saved-item-link')) return; // let the link navigate on its own, not the row
       closeSavedPanelEntirely();
@@ -4861,7 +4890,7 @@ async function requestRoute(from, to, stops = [], wantAlternates = 0, costing = 
   resolverDebugLog(`Routing: found ${data.trip.summary.length.toFixed(1)}km route (${alternates.length} alternate(s)).`, 'success');
   const result = { trip: data.trip, alternates };
   if (useCache) {
-    valhallaCache.set(cacheKey, result);
+    setBounded(valhallaCache, cacheKey, result, CACHE_MAX_ENTRIES);
     capValhallaCache();
   }
   return result;
@@ -6617,6 +6646,8 @@ el.shareRouteBtn.addEventListener('click', async () => {
 /** Reverses compactPlace; returns null on anything malformed so a bad link is just ignored. */
 function expandPlace(p) {
   if (!p || typeof p.la !== 'number' || typeof p.lo !== 'number' || typeof p.lb !== 'string') return null;
+  // JSON can carry Infinity. A shared link is attacker-controlled, so out-of-range coordinates are ignored.
+  if (!Number.isFinite(p.la) || !Number.isFinite(p.lo) || Math.abs(p.la) > 90 || Math.abs(p.lo) > 180) return null;
   return { label: p.lb, lat: p.la, lon: p.lo };
 }
 
@@ -6853,12 +6884,22 @@ function followCamera(lngLat, headingDeg) {
 /** Paints the driven portion of the route dull gray so it falls away as you progress.
  * Also filters out any traffic-overlay dash already behind traveledM, so an old check-in's
  * color doesn't stay bright behind you — filtering just reveals the gray line underneath. */
+// Slicing the route from its start and re-uploading that whole line to the map on EVERY GPS fix gets more expensive the
+// longer the trip is (a 300 km drive re-slices up to 300 km, about once a second). The greyed-out "already driven" part
+// only needs repainting when the vehicle has really moved: ~15 m is under a second at motorway speed.
+const TRAVELED_REPAINT_MIN_M = 15;
+let lastTraveledPaint = { route: null, traveledM: null };
+
 function updateTraveledRouteSegment(traveledM) {
   if (!state.route || traveledM <= 0) {
+    lastTraveledPaint = { route: null, traveledM: null };
     map.getSource('route-traveled').setData(emptyFeatureCollection());
     map.setFilter('route-traffic-line', null);
     return;
   }
+  // Same route object and barely moved: nothing visible would change. A different route (reroute, new trip) always repaints.
+  if (lastTraveledPaint.route === state.route && Math.abs(traveledM - lastTraveledPaint.traveledM) < TRAVELED_REPAINT_MIN_M) return;
+  lastTraveledPaint = { route: state.route, traveledM };
   const traveled = turf.lineSliceAlong(state.route.lineFeature, 0, Math.min(traveledM, state.route.totalDistM), { units: 'meters' });
   map.getSource('route-traveled').setData(traveled);
   map.setFilter('route-traffic-line', ['>', ['get', 'endM'], traveledM]);
@@ -7851,6 +7892,35 @@ el.boardConfirmBtn.addEventListener('click', () => {
 });
 
 // ============================================================================
+// Accessibility and connectivity wiring
+// ============================================================================
+// Every panel, sheet and prompt is announced as a dialog and gets focus when it opens / returns it when it closes.
+manageDialogFocus(el.savedPanel, { labelledBy: 'saved-panel-title' });
+manageDialogFocus(el.offlinePanel, { label: 'Offline maps' });
+manageDialogFocus(el.evDetailsPanel, { labelledBy: 'ev-details-panel-title' });
+manageDialogFocus(el.tripSummaryPanel, { labelledBy: 'trip-summary-title' });
+manageDialogFocus(el.docsPanel, { label: 'Help and credits' });
+manageDialogFocus(el.mapillaryViewer, { label: 'Street-level imagery' });
+manageDialogFocus(el.saveToListPrompt, { labelledBy: 'save-to-list-place-name' });
+manageDialogFocus(el.listNamePrompt, { labelledBy: 'list-name-prompt-title' });
+
+// Escape does what the Back button does: close the top-most layer (a dialog, a place card, the directions form...).
+// A field that handled Escape itself (closing its suggestions list) has already called preventDefault().
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && !e.defaultPrevented && backStack.length) goBackInApp();
+});
+
+// There is no other sign that the network is gone: searches just fail one by one. Downloaded maps keep working.
+const OFFLINE_MESSAGE = 'You are offline. Downloaded maps still work.';
+window.addEventListener('offline', () => {
+  if (!state.navigating && !state.transitTracking) showStatus(OFFLINE_MESSAGE, 'info', { sticky: true });
+});
+window.addEventListener('online', () => {
+  if (el.statusBanner.textContent === OFFLINE_MESSAGE) clearStatus();
+});
+if (!navigator.onLine) window.addEventListener('load', () => showStatus(OFFLINE_MESSAGE, 'info', { sticky: true }));
+
+// ============================================================================
 // PWA installability
 // ============================================================================
 // Skipped inside the Capacitor Android shell — assets are already bundled, no SW benefit.
@@ -7867,6 +7937,27 @@ if ('serviceWorker' in navigator) {
         .catch(() => { /* non-fatal */ });
     }
   } else {
+    // The worker serves the shell cache-first, so on the first visit after a deploy this page was built from the OLD
+    // files while the new worker installs and takes over (sw.js: skipWaiting + clients.claim). When that happens,
+    // reload — but only at a moment that cannot lose anything (see lib/sw-update.js).
+    const hadController = Boolean(navigator.serviceWorker.controller);
+    const pageLoadedAt = Date.now();
+    let updatePromptShown = false;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      const action = updateAction({
+        hadController,
+        navigating: state.navigating || state.transitTracking,
+        layerOpen: backStack.length > 0,
+        hasSearchText: Boolean(el.placeInput.value),
+        msSinceLoad: Date.now() - pageLoadedAt,
+      });
+      if (action === 'reload') {
+        location.reload();
+      } else if (action === 'prompt' && !updatePromptShown) {
+        updatePromptShown = true;
+        showStatus('A new version of the app is ready.', 'info', { sticky: true, action: { text: 'Reload now', onClick: () => location.reload() } });
+      }
+    });
     window.addEventListener('load', () => {
       navigator.serviceWorker.register('sw.js').catch(() => { /* non-fatal: app still works */ });
     });

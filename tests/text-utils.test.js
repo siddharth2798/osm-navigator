@@ -19,6 +19,8 @@ test('isSafeHttpUrl accepts http/https, rejects other schemes', () => {
   assert.equal(isSafeHttpUrl('http://example.com'), true);
   assert.equal(isSafeHttpUrl('javascript:alert(1)'), false);
   assert.equal(isSafeHttpUrl('data:text/html,<script>alert(1)</script>'), false);
+  assert.equal(isSafeHttpUrl('https://user:pw@evil.example/'), false);
+  assert.equal(isSafeHttpUrl('https://trusted.com@evil.example/'), false);
 });
 
 test('isSafeHttpUrl: a non-absolute string resolves against the http://localhost/ fallback base (no `location` in Node), so it is NOT rejected on that basis alone — matches browser behavior against the page origin', () => {
