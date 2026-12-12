@@ -762,6 +762,7 @@ button.ev-detail-link { background: none; border: none; padding: 0; font: inheri
 
 #nav-banner {
   display: flex;
+  flex-wrap: wrap; /* the optional signal row sits on its own line under the turn */
   align-items: center;
   gap: 12px;
   background: var(--panel);
@@ -782,7 +783,20 @@ button.ev-detail-link { background: none; border: none; padding: 0; font: inheri
   align-items: center;
   justify-content: center;
 }
-#nav-banner-text { min-width: 0; }
+#nav-banner-text { flex: 1 1 0; min-width: 0; } /* basis 0 so a long instruction shrinks beside the icon instead of wrapping under it */
+/* Next-traffic-signal row: amber, full width, divided from the turn above. */
+#nav-banner-signal {
+  flex-basis: 100%;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding-top: 9px;
+  border-top: 1px solid var(--border);
+  font-size: 14px;
+  font-weight: 600;
+  color: #f5a524;
+}
+#nav-banner-signal.hidden { display: none; }
 #nav-banner-instruction {
   font-size: 17px;
   font-weight: 600;
@@ -1200,6 +1214,9 @@ button.ev-detail-link { background: none; border: none; padding: 0; font: inheri
    /height request resolves — see updateRouteOptionElevationBadges. */
 .route-option-elevation { font-size: 11px; color: var(--text-dim); margin-top: 2px; }
 .route-option-elevation.hidden { display: none; }
+/* Drive-mode signal count on a route card, with an optional "Fewest" badge — see paintSignalChips. */
+.route-option-signals { display: flex; align-items: center; gap: 6px; font-size: 11px; color: #f5a524; font-weight: 600; margin-top: 3px; }
+.route-option-signals span { background: #22c55e; color: #10151c; border-radius: 6px; padding: 1px 5px; font-size: 10px; font-weight: 700; }
 
 /* Kochi-planned transit itinerary alternatives (see #transit-itinerary-options
    in index.html / renderTransitItineraryOptions in app.js) — a separate DOM

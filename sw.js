@@ -4,7 +4,7 @@
 // files and this value has to change, which changes sw.js, which is what makes a browser install the new worker and
 // refetch the files — so a forgotten manual version bump can no longer leave visitors on stale code. Never edit it by
 // hand: run `npm run sw:hash` (tests/sw-shell.test.js fails while it is out of date).
-const SHELL_BUILD = 'a6b02a9e57e5';
+const SHELL_BUILD = 'a5d6b85ff160';
 const SHELL_CACHE_NAME = `navigator-shell-${SHELL_BUILD}`;
 const TILE_CACHE_NAME = 'offline-tiles'; // keep in sync with CONFIG.TILE_CACHE_NAME in config.js — explicit downloads only, never auto-evicted
 // Tiles from ordinary browsing (not an explicit download) go in this
@@ -36,10 +36,12 @@ const SHELL_FILES = [
   './lib/google-maps-url.js',
   './lib/kochi-geo.js',
   './lib/limiter.js',
+  './lib/route-signals.js',
   './lib/stop-drag-utils.js',
   './lib/suggestion-a11y.js',
   './lib/sw-update.js',
   './lib/text-utils.js',
+  './lib/trace-attributes.js',
   './lib/transit-labels.js',
   './vendor/open-location-code.js',
   './vendor/capacitor-core.js',

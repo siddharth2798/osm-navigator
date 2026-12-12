@@ -12,7 +12,7 @@ Only when the feature is used. "This app's Worker" is the small Cloudflare Worke
 |---|---|---|
 | Type in the search box | The text you typed, as you type (after a short pause), plus a search area around you or the map for category searches | **Nominatim** (`NOMINATIM_URL`, the public OpenStreetMap server by default) |
 | Long-press the map | The coordinates you pressed | **Nominatim** (reverse geocoding) |
-| Plan or reroute a trip, see an elevation or speed-limit profile | The route's waypoints or its shape (the points along it) | **Valhalla**. The public `VALHALLA_URL` (`valhalla1.openstreetmap.de` by default) — unless every waypoint is inside the self-hosted coverage area and `USE_SELF_HOSTED_VALHALLA` is on, in which case it goes through this app's Worker to the maintainer's own Valhalla server |
+| Plan or reroute a trip, see an elevation, speed-limit or traffic-signal profile | The route's waypoints or its shape (the points along it) | **Valhalla**. The public `VALHALLA_URL` (`valhalla1.openstreetmap.de` by default) — unless every waypoint is inside the self-hosted coverage area and `USE_SELF_HOSTED_VALHALLA` is on, in which case it goes through this app's Worker to the maintainer's own Valhalla server |
 | Plan a transit trip in an area with OpenTripPlanner configured | The start and end points | **OpenTripPlanner** (`OTP2_URL`, empty by default) |
 | View the map | Which map tiles you are looking at (so, roughly where) | Your tile host (OpenFreeMap by default). With the satellite layer on, also **Esri / ArcGIS** (`server.arcgisonline.com`) |
 | Open the app | Nothing about you on purpose — but loading the page fetches MapLibre and Turf from **unpkg.com**, which (like any host) sees your IP address and browser | **unpkg.com** |
