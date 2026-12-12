@@ -5,6 +5,7 @@ import android.content.Context;
 import android.graphics.Color;
 import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
+import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
@@ -14,6 +15,7 @@ import android.webkit.JavascriptInterface;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
+import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 
@@ -140,7 +142,17 @@ final class NavigationScreen extends Screen implements CarNavState.Listener, Def
     WebView webView = carMapWebView;
     if (webView == null) {
       webView = new WebView(carContext); // biggest unproven step here — WebView has never been built with a CarContext before, only Activity contexts
-      webView.getSettings().setJavaScriptEnabled(true);
+      WebSettings settings = webView.getSettings();
+      settings.setJavaScriptEnabled(true);
+      // This page is file:// and has a JavascriptInterface. Keep it from reading other files, opening
+      // windows, or navigating away — a top-level load of another origin would keep AndroidCarBridge.
+      // Tile/style requests are subresources, not navigations, so they still go out.
+      settings.setAllowContentAccess(false);
+      settings.setAllowFileAccessFromFileURLs(false);
+      settings.setAllowUniversalAccessFromFileURLs(false);
+      settings.setGeolocationEnabled(false);
+      settings.setJavaScriptCanOpenWindowsAutomatically(false);
+      settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
       webView.setBackgroundColor(Color.rgb(0x20, 0x21, 0x24));
       // Chromium logs console messages to logcat under its own "chromium" tag
       // by default, but only at WARNING+ — this guarantees every level (plain
@@ -154,6 +166,15 @@ final class NavigationScreen extends Screen implements CarNavState.Listener, Def
         }
       });
       webView.setWebViewClient(new WebViewClient() {
+        @Override
+        public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+          Uri uri = request.getUrl();
+          boolean carMap = uri != null && "file".equals(uri.getScheme()) && "android_asset".equals(uri.getHost())
+              && "/car-map.html".equals(uri.getPath());
+          if (!carMap) Log.w(TAG, "blocked navigation to " + uri);
+          return !carMap;
+        }
+
         @Override
         public void onPageFinished(WebView view, String finishedUrl) {
           Log.d(TAG, "onPageFinished: " + finishedUrl);

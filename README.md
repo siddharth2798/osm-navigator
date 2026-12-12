@@ -70,6 +70,7 @@ See [docs/SETUP.md](docs/SETUP.md) for configuring your own services and deployi
 ## Documentation
 
 - [Privacy](docs/PRIVACY.md) — what leaves your device, and to whom.
+- [Security notes](docs/SECURITY.md) — what a deployment publishes, protecting your API keys, and the secret-map settings.
 - [Self-hosting & configuration](docs/SETUP.md) — running it, configuring services, deploying, data freshness.
 - [Kochi Metro + Kochi Water Metro transit](docs/KOCHI_TRANSIT.md) — where the bundled data comes from, its caveats, and how to regenerate it.
 - [The optional Android shell](docs/ANDROID.md) — building, installing, and running the native Android wrapper.

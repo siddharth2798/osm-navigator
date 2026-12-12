@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { handleSpotsRequest, keywordSecretName, SPOT_API_LIMITS } from '../lib/spots-api.js';
+import { handleSpotsRequest, isValidCollectionId, keywordSecretName, minKeywordLength, SPOT_API_LIMITS } from '../lib/spots-api.js';
 import { hashKeyword } from '../lib/collections.js';
 import { createTestD1 } from './helpers/d1-sqlite.mjs';
 
@@ -102,6 +102,15 @@ test('collection details need the right key', async () => {
   assert.equal('keyword_hash' in body, false);
 });
 
+test('a collection colour that is not plain hex is never returned to the client', async () => {
+  const env = setup();
+  env.DB.raw.prepare("UPDATE collections SET color = ? WHERE id = 'food'").run('#fff;background:url(//evil)');
+  const body = await (await call(env, 'GET', '/api/spots/collection?c=food')).json();
+  assert.equal(body.color, '#e8590c');
+  env.DB.raw.prepare("UPDATE collections SET color = ? WHERE id = 'food'").run('#2b8a3e');
+  assert.equal((await (await call(env, 'GET', '/api/spots/collection?c=food')).json()).color, '#2b8a3e');
+});
+
 test('create then list returns the spot inside the bbox only, without private fields', async () => {
   const env = setup();
   const created = await createSpot(env);
@@ -172,6 +181,15 @@ test('create validates input, unknown categories and oversize or malformed bodie
   assert.equal((await createSpot(env, { url: 'javascript:alert(1)' })).status, 400);
   assert.equal((await call(env, 'POST', '/api/spots?c=food', { body: 'not json' })).status, 400);
   assert.equal((await call(env, 'POST', '/api/spots?c=food', { body: { ...draft(), note: 'x'.repeat(5000) } })).status, 400);
+
+  const big = new Uint8Array(SPOT_API_LIMITS.MAX_BODY_BYTES * 3).fill(120);
+  const stream = new ReadableStream({ start(c) { c.enqueue(big.slice(0, 20000)); c.enqueue(big.slice(20000)); c.close(); } });
+  const req = new Request('https://example.com/api/spots?c=food', {
+    method: 'POST', body: stream, duplex: 'half', headers: { 'x-collection-key': KEY, 'cf-connecting-ip': '1.1.1.1' },
+  });
+  const oversized = await handleSpotsRequest(req, env, NOW);
+  assert.equal(oversized.status, 400);
+  assert.match((await oversized.json()).error, /too large/i);
 });
 
 test('create stores HTML-looking text verbatim as data (escaping is the client\'s job)', async () => {
@@ -306,4 +324,102 @@ test('unknown paths and wrong methods are rejected cleanly', async () => {
   assert.equal((await call(env, 'GET', '/api/spots/unknown/thing/else')).status, 404);
   assert.equal((await call(env, 'PUT', '/api/spots')).status, 405);
   assert.equal((await call(env, 'POST', '/api/spots/manifest')).status, 405);
+});
+
+// ---------------------------------------------------------------- hardening
+
+test('responses built by the API carry nosniff (the _headers file only covers static assets)', async () => {
+  const env = setup();
+  for (const path of ['/api/spots/manifest', '/api/spots/collection?c=food', '/api/spots/missing-route']) {
+    assert.equal((await call(env, 'GET', path)).headers.get('x-content-type-options'), 'nosniff', path);
+  }
+});
+
+test('collection ids are letters and digits only, so two ids can never share one keyword secret', async () => {
+  assert.ok(isValidCollectionId('food') && isValidCollectionId('views2'));
+  for (const bad of ['a-b', 'a_b', 'Food', '', 'a b', 'food!', null, undefined, 42]) assert.equal(isValidCollectionId(bad), false, String(bad));
+  // A collection whose id breaks the rule is disabled even if a matching secret exists.
+  const env = setup({ SPOT_KEYWORD_A_B: KEY });
+  env.DB.raw.prepare("INSERT INTO collections (id, title, icon, color, categories_json, created_at) VALUES ('a-b', 'X', '📍', '#e8590c', '[]', 0)").run();
+  const { collections } = await (await call(env, 'GET', '/api/spots/manifest', { key: null })).json();
+  assert.deepEqual(collections.map((c) => c.id), ['food']);
+  assert.equal((await call(env, 'GET', '/api/spots/collection?c=a-b')).status, 401);
+});
+
+test('SPOT_MIN_KEYWORD_LENGTH raises the bar for keywords without breaking the default', async () => {
+  assert.equal(minKeywordLength({}), 3);
+  assert.equal(minKeywordLength({ SPOT_MIN_KEYWORD_LENGTH: '20' }), 20);
+  assert.equal(minKeywordLength({ SPOT_MIN_KEYWORD_LENGTH: '1' }), 3, 'never below the built-in floor');
+  assert.equal(minKeywordLength({ SPOT_MIN_KEYWORD_LENGTH: 'abc' }), 3);
+  // 'secret eats' is 11 characters: fine by default, disabled once the owner asks for 20+.
+  assert.equal((await call(setup(), 'GET', '/api/spots/collection?c=food')).status, 200);
+  const strict = setup({ SPOT_MIN_KEYWORD_LENGTH: '20' });
+  assert.deepEqual((await (await call(strict, 'GET', '/api/spots/manifest', { key: null })).json()).collections, []);
+  assert.equal((await call(strict, 'GET', '/api/spots/collection?c=food')).status, 401);
+  strict.SPOT_KEYWORD_FOOD = 'a long enough passphrase here';
+  assert.equal((await call(strict, 'GET', '/api/spots/collection?c=food', { key: 'a long enough passphrase here' })).status, 200);
+});
+
+test('IPv6 addresses inside one /64 share a single create limit instead of each getting a fresh one', async () => {
+  const env = setup();
+  const sameNetwork = (i) => `2001:db8:abcd:12:${i.toString(16)}::${i.toString(16)}`;
+  for (let i = 0; i < SPOT_API_LIMITS.CREATES_PER_DAY; i++) {
+    assert.equal((await createSpot(env, { name: `Spot ${i}`, lat: 9 + i * 0.01 }, { ip: sameNetwork(i + 1) })).status, 201, `create #${i}`);
+  }
+  assert.equal((await createSpot(env, { name: 'One too many', lat: 12 }, { ip: sameNetwork(999) })).status, 429);
+  assert.equal((await createSpot(env, { name: 'Other network', lat: 12.5 }, { ip: '2001:db8:abcd:13::1' })).status, 201);
+});
+
+test('a map has a size limit, so a flood of spam spots cannot fill the database', async () => {
+  const env = setup();
+  const insert = env.DB.raw.prepare(
+    `INSERT INTO spots (id, collection_id, name, lat, lon, category, note, url, created_at, updated_at, author_hash)
+     VALUES (?, 'food', ?, ?, ?, 'cafe', '', '', 0, 0, 'seed')`);
+  for (let i = 0; i < SPOT_API_LIMITS.MAX_SPOTS_PER_COLLECTION; i++) insert.run(`s${i}`, `Seed ${i}`, 20 + (i % 70) * 0.5, 70 + Math.floor(i / 70) * 0.1);
+  const res = await createSpot(env, { name: 'Overflow', lat: 11, lon: 76 });
+  assert.equal(res.status, 409);
+  assert.match((await res.json()).error, /size limit/i);
+});
+
+test('only so many reports are accepted per map per day, however many identities send them', async () => {
+  const env = setup();
+  const ids = [];
+  for (let i = 0; i < SPOT_API_LIMITS.REPORTS_PER_COLLECTION_PER_DAY + 2; i++) {
+    const res = await createSpot(env, { name: `Spot ${i}`, lat: 9 + i * 0.01 }, { ip: `10.1.${i}.1` });
+    ids.push((await res.json()).spot.id);
+  }
+  let accepted = 0;
+  let refused = 0;
+  for (let i = 0; i < ids.length; i++) {
+    const res = await call(env, 'POST', `/api/spots/${ids[i]}/report`, { ip: `10.9.${i}.1` });
+    if (res.status === 200) accepted++; else if (res.status === 429) refused++;
+  }
+  assert.equal(accepted, SPOT_API_LIMITS.REPORTS_PER_COLLECTION_PER_DAY);
+  assert.equal(refused, 2);
+});
+
+test('admin routes: the token is checked by digest (any wrong value is a plain 401), and PATCH cleans text like a new spot', async () => {
+  const env = setup({ ADMIN_TOKEN: 'owner-token-0123456789' });
+  const { spot } = await (await createSpot(env)).json();
+  const patch = (body, token = 'owner-token-0123456789') => call(env, 'PATCH', `/api/spots/${spot.id}`, { body, headers: { authorization: `Bearer ${token}` } });
+  for (const wrong of ['x', 'owner-token-0123456789x', 'owner-token-012345678', '']) assert.equal((await patch({ status: 'hidden' }, wrong)).status, 401, wrong);
+
+  assert.equal((await patch({ name: '  Fixed\u202E name\u200B  ', note: 'line\none\u0085two' })).status, 200);
+  const row = env.DB.raw.prepare('SELECT name, note FROM spots WHERE id = ?').get(spot.id);
+  assert.deepEqual({ ...row }, { name: 'Fixed name', note: 'line one two' });
+
+  assert.equal((await patch({ name: '\u200B\u200B' })).status, 400, 'a name that is empty after cleaning is refused');
+  assert.equal((await patch({ name: 'x'.repeat(81) })).status, 400);
+  assert.equal((await patch({ name: 42 })).status, 400);
+  assert.equal((await patch({ note: 'x'.repeat(501) })).status, 400);
+  assert.equal((await patch({ note: ['not a string'] })).status, 400);
+});
+
+test('invisible and bidi characters are removed from names and notes sent through the public create route too', async () => {
+  const env = setup();
+  const res = await createSpot(env, { name: 'Real\u202ECafe\u200B', note: 'ok\u0085note' });
+  assert.equal(res.status, 201);
+  const { spot } = await res.json();
+  assert.equal(spot.name, 'RealCafe');
+  assert.equal(spot.note, 'ok note');
 });

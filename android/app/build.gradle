@@ -90,11 +90,6 @@ dependencies {
 
 apply from: 'capacitor.build.gradle'
 
-try {
-    def servicesJSON = file('google-services.json')
-    if (servicesJSON.text) {
-        apply plugin: 'com.google.gms.google-services'
-    }
-} catch(Exception e) {
-    logger.info("google-services.json not found, google-services plugin not applied. Push Notifications won't work")
-}
+// (Capacitor's template also applied the google-services plugin here when a google-services.json was present. This app
+// uses no Firebase or push notifications and ships no such file, so the plugin was never applied; it and its build
+// classpath entry were removed. Re-add both if you ever add Firebase.)

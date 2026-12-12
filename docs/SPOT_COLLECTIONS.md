@@ -63,8 +63,10 @@ Worker deployments only (not Pages Functions, not GitHub Pages).
    (Seeds live outside `migrations/` because `migrations apply` runs every `.sql` file in that folder.)
 5. Set the keyword: `wrangler secret put SPOT_KEYWORD_FOOD`
 6. Set the owner token used for moderation and bulk import: `wrangler secret put ADMIN_TOKEN`
-7. Optional: `wrangler secret put SPOT_SALT` (any random string) to vary the published hash salt per deployment, and
-   `wrangler secret put IP_SALT` to vary the abuse-limiting hash.
+7. Recommended: `wrangler secret put SPOT_SALT` and `wrangler secret put IP_SALT` (any random strings): the first varies
+   the published hash salt per deployment, the second the abuse-limiting hash (its built-in default is public in this
+   repository). To refuse weak keywords, also set the variable `SPOT_MIN_KEYWORD_LENGTH` to e.g. `20`. See
+   [SECURITY.md](SECURITY.md) for the full checklist, including Cloudflare rate-limit rules.
 8. `wrangler deploy`
 
 For `wrangler dev`, put `SPOT_KEYWORD_FOOD=...` and `ADMIN_TOKEN=...` in `.dev.vars` (gitignored) and run
@@ -83,7 +85,8 @@ VALUES ('views', 'Hidden views', '🌄', '#2b8a3e',
   CAST(strftime('%s','now') AS INTEGER) * 1000);
 ```
 
-then `wrangler secret put SPOT_KEYWORD_VIEWS`. Categories drive the filter chips and the type picker in the add form.
+then `wrangler secret put SPOT_KEYWORD_VIEWS`. The id may contain only lowercase letters and digits. Categories drive the
+filter chips and the type picker in the add form.
 A collection with no keyword secret (or one shorter than 3 characters) is disabled and invisible.
 
 ## Owner tools

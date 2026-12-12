@@ -2,7 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   bboxAround, googleMapsSpotUrl, hashKeyword, haversineM, keywordCandidates, matchCollection,
-  normalizeKeyword, parseBbox, parseLatLon, safeEqual, validateSpotDraft,
+  cleanSpotName, cleanSpotText, DEFAULT_COLLECTION_COLOR, normalizeKeyword, parseBbox, parseLatLon, rateLimitIdentity,
+  safeColor, safeEqual, validateSpotDraft,
 } from '../lib/collections.js';
 
 const CATEGORIES = ['street-food', 'cafe'];
@@ -94,6 +95,15 @@ test('parseBbox accepts any box inside the world, and rejects malformed, inverte
   assert.equal(parseBbox('0,0,10,10', 5), null); // a caller can still ask for a tighter cap
 });
 
+test('safeColor allows plain hex colours only, because the value ends up in SVG attributes and style properties', () => {
+  for (const ok of ['#e8590c', '#FFF', '#abcd', '#11223344', '#2b8a3e']) assert.equal(safeColor(ok), ok);
+  for (const bad of ['red', 'rgb(1,2,3)', '#12', '#12345', '#1234567', '#ggg', 'url(javascript:x)',
+    '#fff;background:url(//evil)', '#fff" onload="alert(1)', '', null, undefined, 123, {}]) {
+    assert.equal(safeColor(bad), DEFAULT_COLLECTION_COLOR, `should reject ${JSON.stringify(bad)}`);
+  }
+  assert.equal(safeColor('nope', '#000000'), '#000000');
+});
+
 test('parseLatLon accepts "lat,lon" and rejects the rest', () => {
   assert.deepEqual(parseLatLon('12.87,74.84'), { lat: 12.87, lon: 74.84 });
   assert.equal(parseLatLon('12.87'), null);
@@ -111,4 +121,59 @@ test('bboxAround builds a parseable box centred on the point', () => {
 test('haversineM is ~0 for the same point and ~111 km per degree of latitude', () => {
   assert.equal(haversineM(10, 76, 10, 76), 0);
   assert.ok(Math.abs(haversineM(10, 76, 11, 76) - 111195) < 200);
+});
+
+const GOOD = { name: 'A', lat: 1, lon: 1, category: 'cafe' };
+
+test('coordinates must be real numbers: null, empty text, [], false and booleans no longer become (0, 0)', () => {
+  for (const bad of [null, undefined, '', '   ', [], false, true, {}, 'abc', NaN, Infinity, '1e999']) {
+    assert.equal(validateSpotDraft({ ...GOOD, lat: bad }, CATEGORIES).ok, false, `lat ${JSON.stringify(bad)}`);
+    assert.equal(validateSpotDraft({ ...GOOD, lon: bad }, CATEGORIES).ok, false, `lon ${JSON.stringify(bad)}`);
+  }
+  // ...while real numbers, numeric text and a genuine 0 are fine.
+  for (const good of [0, 12.5, '12.5', ' -7.25 ']) assert.equal(validateSpotDraft({ ...GOOD, lat: good }, CATEGORIES).ok, true, String(good));
+});
+
+test('names and notes lose invisible, bidi-override and C1 control characters', () => {
+  const sneaky = 'Cafe\u200B \u202Egnp.exe\u202C\u0085Plaza\u00AD\uFEFF\u2066x\u2069';
+  assert.equal(cleanSpotText(sneaky), 'Cafe gnp.exe Plazax'); // the invisible characters vanish; they do not become spaces
+  const res = validateSpotDraft({ ...GOOD, name: sneaky, note: sneaky }, CATEGORIES);
+  assert.equal(res.value.name, 'Cafe gnp.exe Plazax');
+  assert.equal(res.value.note, 'Cafe gnp.exe Plazax');
+  assert.ok(!/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\u0080-\u009F\uFEFF\u00AD]/.test(res.value.name));
+});
+
+test('names are NFKC-normalised so look-alike forms cannot impersonate another name; ordinary text is untouched', () => {
+  assert.equal(cleanSpotName('ＤｈｅＰｕｔｔｕ'), 'DhePuttu');       // full-width letters
+  assert.equal(cleanSpotName('ﬁsh ﬂour'), 'fish flour');            // ligatures
+  assert.equal(cleanSpotName("Pabba's  Café"), "Pabba's Café");
+  assert.equal(cleanSpotName('മീൻ കറി'), 'മീൻ കറി');               // Malayalam is left as it was
+  assert.equal(cleanSpotText('日本語のメモ'), '日本語のメモ');
+});
+
+test('links are stored in canonical form, and ones with embedded credentials or odd schemes are refused', () => {
+  const link = (url) => validateSpotDraft({ ...GOOD, url }, CATEGORIES);
+  assert.equal(link('https://Example.COM/a b?x=1#frag').value.url, 'https://example.com/a%20b?x=1#frag');
+  assert.equal(link('  https://example.com  ').value.url, 'https://example.com/');
+  assert.equal(link('').value.url, '');
+  assert.equal(link('http:example.com').value.url, 'http://example.com/'); // browsers read this as a plain http link
+  for (const bad of ['https://user:pw@evil.example/', 'https://trusted.com@evil.example/', 'javascript:alert(1)',
+    'data:text/html,hi', 'ftp://example.com', '//example.com', 'example.com']) {
+    assert.equal(link(bad).ok, false, bad);
+  }
+});
+
+test('rateLimitIdentity keeps an IPv4 address whole but collapses an IPv6 address to its /64', () => {
+  assert.equal(rateLimitIdentity('203.0.113.7'), '203.0.113.7');
+  assert.equal(rateLimitIdentity('::ffff:203.0.113.7'), '203.0.113.7');
+  assert.equal(rateLimitIdentity(undefined), 'unknown');
+  assert.equal(rateLimitIdentity(''), 'unknown');
+  // Same household /64, different interface ids and spellings: one identity.
+  const same = ['2001:db8:abcd:12::1', '2001:db8:abcd:12:ffff:ffff:ffff:ffff', '2001:0db8:abcd:0012:0000:0000:0000:0001', '2001:DB8:ABCD:12::beef%en0'];
+  assert.equal(new Set(same.map(rateLimitIdentity)).size, 1);
+  // A different /64 is a different identity.
+  assert.notEqual(rateLimitIdentity('2001:db8:abcd:13::1'), rateLimitIdentity('2001:db8:abcd:12::1'));
+  assert.equal(rateLimitIdentity('2001:db8::1'), '2001:db8:0:0::/64');
+  assert.equal(rateLimitIdentity('::1'), '0:0:0:0::/64');
+  assert.equal(rateLimitIdentity('not-an-ip:::'), 'not-an-ip:::'); // unrecognisable input is left as-is, never throws
 });
